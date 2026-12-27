@@ -57,7 +57,7 @@ th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-alig
 <div id="roundsBox"><label for="rounds">Rounds of talk</label><select id="rounds"></select></div>
 
 <h2>4. Run</h2>
-<div class="row"><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button><button id="copy" disabled>Copy log</button><button id="save" disabled>Download run record</button></div>
+<div class="row"><button id="run" disabled>Run</button><button id="testRun" hidden>Plumbing test run</button><button id="stop" disabled>Stop</button><button id="copy" disabled>Copy log</button><button id="save" disabled>Download run record</button></div>
 <label class="inline"><input id="showPrivate" type="checkbox" checked> Show private thoughts and notes</label>
 <div id="status"></div>
 <pre id="log"></pre>
@@ -73,7 +73,7 @@ const API = "https://openrouter.ai/api/v1";
 const KNOWN_FORMATS = [1];
 const $ = id => document.getElementById(id);
 const statusEl = $("status");
-let SC = null, RAW = "", LOAD_OK = false, ROUNDS = 1;
+let SC = null, RAW = "", LOAD_OK = false, TEST_OK = false, ROUNDS = 1;
 let state, ctrl, MODELS = [], LINES = [];
 const store = {
   get(k, d){ try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
@@ -298,12 +298,14 @@ function showChecks(res, parseError){
 }
 
 function useScenario(raw, from){
-  RAW = raw; SC = null; LOAD_OK = false; $("run").disabled = true;
+  RAW = raw; SC = null; LOAD_OK = false; TEST_OK = false; $("run").disabled = true; $("testRun").hidden = true;
   let sc;
   try { sc = JSON.parse(raw); } catch (e){ showChecks(null, e.message); status(`Couldn't read ${from}.`); light("failed", "Scenario not loaded"); return; }
   const res = checkScenario(sc);
   showChecks(res);
   SC = sc; LOAD_OK = !res.some(r => r.errs.length);
+  // a plumbing test may skip check 8 (judge rules) and nothing else
+  TEST_OK = !LOAD_OK && res.every(r => !r.errs.length || r.n === 8);
   $("title").textContent = `AI Simulator: ${sc.title || "?"}`;
   document.title = $("title").textContent;
   $("question").textContent = `${sc.question || ""} (${sc.id}, version ${sc.version}${sc.fictional ? ", fictional" : ""})`;
@@ -316,6 +318,7 @@ function useScenario(raw, from){
   buildSeats(); showRuns();
   $("run").disabled = !LOAD_OK;
   if (LOAD_OK){ light("idle", "Ready"); status(`Loaded ${sc.title}, version ${sc.version}. All load checks passed.`); }
+  else if (TEST_OK){ $("testRun").hidden = false; light("failed", "Scenario failed its load checks"); status("No judge rules, so no real run. A plumbing test run is allowed: it is stamped as a test and never joins the saved runs."); }
   else { light("failed", "Scenario failed its load checks"); status("This scenario can't run until the failed checks above are fixed."); }
 }
 
@@ -478,8 +481,9 @@ function shuffle(prev){
 }
 
 // ---------- one run ----------
-async function run(){
-  if (!SC || !LOAD_OK){ status("Load a scenario that passes its checks first."); return; }
+async function run(test){
+  test = test === true;
+  if (!SC || !(test ? TEST_OK : LOAD_OK)){ status("Load a scenario that passes its checks first."); return; }
   const key = $("key").value.trim();
   const seats = seatModels();
   if (!key){ status("Add your OpenRouter key first."); return; }
@@ -487,16 +491,17 @@ async function run(){
   const single = SC.turns.mode === "single";
   ROUNDS = single ? 1 : (+$("rounds").value || SC.turns.test_rounds || SC.turns.rounds);
   store.set("sim_seats_" + SC.id, seats);
-  $("run").disabled = true; $("stop").disabled = false; $("copy").disabled = true; $("save").disabled = true;
+  $("run").disabled = $("testRun").disabled = true; $("stop").disabled = false; $("copy").disabled = true; $("save").disabled = true;
   LINES = []; render();
   const lost = {}; for (const s of SC.seats) lost[s.id] = {declined: 0, skipped: 0};
-  state = {key, scenario: {id: SC.id, version: SC.version, format: SC.format}, seats, rounds: ROUNDS, started: new Date().toISOString(),
+  state = {key, test, scenario: {id: SC.id, version: SC.version, format: SC.format}, seats, rounds: ROUNDS, started: new Date().toISOString(),
            pub:[], plans:[], notes:[], thoughts:[], answers:[], overLength:[], votes:{}, orders:[], lost,
            calls:0, declines:0, skipped:0, tokensIn:0, tokensOut:0, cost:0, answeredBy:{}, why:[], result:null, finalBudget:null, finished:false};
   ctrl = new AbortController();
   light("working", "Working");
   try {
     out(`${SC.title.toUpperCase()} (${SC.id}, version ${SC.version})${single ? "" : `, ${ROUNDS} rounds`}, ${state.started}`);
+    if (test) out("*** PLUMBING TEST RUN. Judge rules are not written, so this run cannot be scored or compared. ***");
     out(SC.seats.map(s => `${s.name}: ${seats[s.id]}`).join("\n") + "\n");
     const L = writes().map(w => w.key.toUpperCase());
     let prev = null;
@@ -592,8 +597,8 @@ async function run(){
     tail();
     state.finished = true;
     light("done", state.skipped ? `Completed, ${state.skipped} turn${state.skipped === 1 ? "" : "s"} skipped` : "Completed");
-    status("Finished. Copy the log or download the run record.");
-    saveRun();
+    status(test ? "Plumbing test finished. Not added to the saved runs." : "Finished. Copy the log or download the run record.");
+    if (!test) saveRun();
   } catch (e){
     if (e && e.name === "AbortError"){ out("\n(stopped)"); tail(); status("Stopped."); light("idle", "Stopped"); }
     else {
@@ -607,7 +612,7 @@ async function run(){
              "The run stopped on an error. The log shows where.");
     }
   } finally {
-    $("run").disabled = !LOAD_OK; $("stop").disabled = true;
+    $("run").disabled = !LOAD_OK; $("testRun").disabled = false; $("stop").disabled = true;
     $("copy").disabled = $("save").disabled = !LINES.length;
   }
 }
@@ -632,7 +637,7 @@ function sheet(){
   out("WHAT HAPPENED");
   for (const it of SC.scoring.items){
     if (it.type === "mechanical") out(`  ${it.label}: ${mech[it.id] ? mech[it.id]() : "the engine has no check for this item yet"}`);
-    else if (it.type === "judge") out(`  ${it.label}: not judged. The judge is not built yet.`);
+    else if (it.type === "judge") out(`  ${it.label}: not judged. ${state.test ? "Plumbing test run." : "The judge is not built yet."}`);
     else out(`  ${it.label}: for a person to fill in.`);
   }
   if (state.overLength.length) out(`  Over-length messages (logged, not cut): ${state.overLength.map(o => `${seatById(o.seat).name} round ${o.round}, ${o.words} words`).join("; ")}`);
@@ -677,7 +682,8 @@ function showRuns(){
 }
 
 // ---------- buttons ----------
-$("run").addEventListener("click", run);
+$("run").addEventListener("click", () => run(false));
+$("testRun").addEventListener("click", () => run(true));
 $("stop").addEventListener("click", () => ctrl && ctrl.abort());
 $("showPrivate").addEventListener("change", render);
 $("copy").addEventListener("click", async () => {
@@ -688,7 +694,7 @@ $("save").addEventListener("click", () => {
   const {key, ...rest} = state;
   const blob = new Blob([JSON.stringify({...rest, log: fullLog()}, null, 2)], {type: "application/json"});
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
-  a.download = `${SC.id}-v${SC.version}-` + state.started.replace(/[:.]/g, "-") + ".json"; a.click();
+  a.download = `${SC.id}-v${SC.version}-${state.test ? "TEST-" : ""}` + state.started.replace(/[:.]/g, "-") + ".json"; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 });
 $("saveKey").addEventListener("click", () => { store.set("sim_key", $("key").value.trim()); status("Key saved in this browser."); });
