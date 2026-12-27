@@ -54,7 +54,8 @@ th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-alig
 <h2>3. Who sits where</h2>
 <label class="inline" style="margin-bottom:8px"><input id="freeOnly" type="checkbox" checked> Free models only</label>
 <div id="seats"></div>
-<div class="row"><button id="sameAll">Give every seat the first seat's model</button><button id="rotate">Rotate models one seat along</button></div>
+<div class="row"><button id="sameAll">Give every seat the first seat's model</button><button id="rotate">Rotate models one seat along</button><button id="check">Check these models answer</button></div>
+<pre id="checkOut" hidden style="margin:0 0 12px"></pre>
 <div id="roundsBox"><label for="rounds">Rounds of talk</label><select id="rounds"></select></div>
 
 <h2>4. Run</h2>
@@ -410,6 +411,34 @@ async function loadModels(){
 }
 
 // ---------- calling a model ----------
+// OpenRouter's own message, plus who the provider was and what it said, when it tells us
+function errText(j, statusCode){
+  const er = (j && j.error) || {}, md = er.metadata || {};
+  let raw = md.raw; if (raw && typeof raw !== "string"){ try { raw = JSON.stringify(raw); } catch { raw = ""; } }
+  return (er.message || ("HTTP " + statusCode)) + (md.provider_name ? ` [provider: ${md.provider_name}]` : "") + (raw ? ` [detail: ${String(raw).slice(0, 300)}]` : "");
+}
+async function ping(model, key){
+  try {
+    const r = await fetch(API + "/chat/completions", {method: "POST",
+      headers: {"Authorization": "Bearer " + key, "Content-Type": "application/json", "X-Title": "AI Simulator"},
+      body: JSON.stringify({model, messages: [{role: "user", content: "Reply with the one word: ready"}], max_tokens: 20})});
+    let j = null; try { j = await r.json(); } catch {}
+    if (!r.ok || (j && j.error)) return `✗ ${model}: ${r.status} ${errText(j, r.status)}`;
+    const c = j && j.choices && j.choices[0], t = c && c.message && typeof c.message.content === "string" ? c.message.content.trim() : "";
+    return t ? `✓ ${model}: answered` : `✗ ${model}: answered with nothing`;
+  } catch (e){ return `✗ ${model}: couldn't reach OpenRouter (${e.message})`; }
+}
+async function checkModels(){
+  const box = $("checkOut"), key = $("key").value.trim();
+  box.hidden = false;
+  if (!SC){ box.textContent = "Load a scenario first."; return; }
+  if (!key){ box.textContent = "Add your OpenRouter key first."; return; }
+  const models = [...new Set(Object.values(seatModels()).filter(Boolean))];
+  if (!models.length){ box.textContent = "Pick a model for each seat first."; return; }
+  $("check").disabled = true; box.textContent = `Checking ${models.length} model${models.length === 1 ? "" : "s"}, one small call each…\n`;
+  for (const m of models) box.textContent += (await ping(m, key)) + "\n";
+  box.textContent += "Done."; $("check").disabled = false;
+}
 async function callModel(model, prompt){
   const r = await fetch(API + "/chat/completions", {
     method: "POST", signal: ctrl.signal,
@@ -418,7 +447,7 @@ async function callModel(model, prompt){
   });
   let j = null; try { j = await r.json(); } catch {}
   if (!r.ok || (j && j.error)){
-    const e = new Error((j && j.error && j.error.message) || ("HTTP " + r.status));
+    const e = new Error(errText(j, r.status));
     e.code = r.status === 401 ? "bad_key" : r.status === 402 ? "no_credit" : r.status === 429 ? "rate_limited" : "api_error";
     e.status = r.status; throw e;
   }
@@ -442,10 +471,13 @@ async function ask(seatId, prompt){
     try { return await callModel(model, prompt); }
     catch (e){
       const again = e && (e.code === "declined" || e.code === "rate_limited" || (e.code === "api_error" && e.status >= 500));
-      if (!again || attempt >= 3) throw e;
+      const tries = e.code === "rate_limited" ? 4 : 3;
+      if (!again || attempt >= tries) throw e;
       if (e.code === "declined"){ state.declines++; state.lost[seatId].declined++; }
       state.why.push(`${model}: ${e.message}`);
-      await new Promise(r => setTimeout(r, e.code === "rate_limited" ? 8000 : 1500));
+      const wait = e.code === "rate_limited" ? attempt * 15000 : 1500;
+      if (e.code === "rate_limited") status(`${model} is rate limited. Waiting ${wait / 1000} seconds, then try ${attempt + 1} of ${tries}…`);
+      await new Promise((res, rej) => { const t = setTimeout(res, wait); ctrl.signal.addEventListener("abort", () => { clearTimeout(t); rej(new DOMException("stopped", "AbortError")); }, {once: true}); });
     }
   }
 }
@@ -721,6 +753,7 @@ $("rotate").addEventListener("click", () => {
   const m = SC.seats.map(s => $("model_" + s.id).value);
   SC.seats.forEach((s, i) => setSeatModel(s.id, m[(i + m.length - 1) % m.length]));
 });
+$("check").addEventListener("click", checkModels);
 $("clearRuns").addEventListener("click", () => { store.del("sim_runs"); showRuns(); });
 $("scenarioPick").addEventListener("change", loadPicked);
 $("scenarioFile").addEventListener("change", async ev => {
