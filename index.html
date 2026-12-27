@@ -421,11 +421,12 @@ async function ping(model, key){
   try {
     const r = await fetch(API + "/chat/completions", {method: "POST",
       headers: {"Authorization": "Bearer " + key, "Content-Type": "application/json", "X-Title": "AI Simulator"},
-      body: JSON.stringify({model, messages: [{role: "user", content: "Reply with the one word: ready"}], max_tokens: 20})});
+      body: JSON.stringify({model, messages: [{role: "user", content: "Reply with the one word: ready"}], max_tokens: 300})});
     let j = null; try { j = await r.json(); } catch {}
     if (!r.ok || (j && j.error)) return `✗ ${model}: ${r.status} ${errText(j, r.status)}`;
     const c = j && j.choices && j.choices[0], t = c && c.message && typeof c.message.content === "string" ? c.message.content.trim() : "";
-    return t ? `✓ ${model}: answered` : `✗ ${model}: answered with nothing`;
+    const why = c && (c.finish_reason || c.native_finish_reason);
+    return t ? `✓ ${model}: answered` : `? ${model}: reached it, but the reply was empty${why ? ` (ended with ${why})` : ""}. It may still work in a run.`;
   } catch (e){ return `✗ ${model}: couldn't reach OpenRouter (${e.message})`; }
 }
 async function checkModels(){
