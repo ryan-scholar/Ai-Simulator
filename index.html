@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Simulator</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mute:#666;--line:#ccc;--soft:#f4f4f4;--ok:#1f9d55;--bad:#d33}
+@media (prefers-color-scheme:dark){:root{--bg:#141414;--fg:#eee;--mute:#aaa;--line:#444;--soft:#1f1f1f}}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:16px;max-width:760px;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:20px;margin:0 0 4px} h2{font-size:16px;margin:20px 0 8px}
+p{margin:0 0 12px;color:var(--mute)}
+label{display:block;font-size:13px;color:var(--mute);margin:8px 0 2px}
+label.inline{display:flex;gap:8px;align-items:center;font-size:15px;color:var(--fg)}
+input,select,button{font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;max-width:100%}
+input,select{width:100%} input[type=checkbox]{width:auto}
+button{padding:10px 16px;margin:0 8px 8px 0} button:disabled{opacity:.5}
+.seat{background:var(--soft);border-radius:8px;padding:8px 12px 12px;margin:0 0 8px}
+.seat b{display:block}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.light{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;margin:0 0 12px;border:1px solid var(--line);border-radius:999px;font-weight:600}
+.dot{width:14px;height:14px;border-radius:50%;background:#999}
+.light.working .dot{background:#e0a100;animation:pulse 1s ease-in-out infinite}
+.light.done .dot{background:var(--ok)} .light.failed .dot{background:var(--bad)}
+@keyframes pulse{50%{opacity:.3}}
+#status{min-height:24px;color:var(--mute);margin:0 0 8px}
+#checks{list-style:none;margin:8px 0;padding:0;font-size:14px}
+#checks li{padding:2px 0} #checks .ok::before{content:"✓ ";color:var(--ok)} #checks .bad::before{content:"✗ ";color:var(--bad)}
+#checks .bad{font-weight:600} #checks small{display:block;font-weight:400;color:var(--mute);margin-left:18px}
+pre{white-space:pre-wrap;word-break:break-word;font:14px/1.5 ui-monospace,Menlo,monospace;border-top:1px solid var(--line);padding-top:12px;margin:0}
+.scroll{overflow-x:auto} table{border-collapse:collapse;font-size:13px;min-width:100%}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="light" class="light idle" role="status"><span class="dot"></span><span id="lightText">Ready</span></div>
+<h1 id="title">AI Simulator</h1>
+<p id="question">One engine, many scenarios. Every seat is a separate model call that sees only its own brief, the public record, its own notebook and notes sent to or by it.</p>
+
+<h2>1. Scenario</h2>
+<label for="scenarioPick">Scenario file</label>
+<select id="scenarioPick"></select>
+<label for="scenarioFile">Or load a scenario file from this device</label>
+<input id="scenarioFile" type="file" accept=".json,application/json">
+<ul id="checks"></ul>
+
+<h2>2. Your OpenRouter key</h2>
+<label for="key">Kept in this browser only. It is sent to openrouter.ai and nowhere else.</label>
+<input id="key" type="password" autocomplete="off" placeholder="sk-or-...">
+<div class="row" style="margin-top:8px"><button id="saveKey">Save key</button><button id="forgetKey">Forget key</button></div>
+
+<h2>3. Who sits where</h2>
+<div id="seats"></div>
+<div class="row"><button id="sameAll">Give every seat the first seat's model</button><button id="rotate">Rotate models one seat along</button></div>
+<div id="roundsBox"><label for="rounds">Rounds of talk</label><select id="rounds"></select></div>
+
+<h2>4. Run</h2>
+<div class="row"><button id="run" disabled>Run</button><button id="stop" disabled>Stop</button><button id="copy" disabled>Copy log</button><button id="save" disabled>Download run record</button></div>
+<label class="inline"><input id="showPrivate" type="checkbox" checked> Show private thoughts and notes</label>
+<div id="status"></div>
+<pre id="log"></pre>
+
+<h2>Runs saved in this browser</h2>
+<p id="runsNote"></p>
+<div class="scroll"><table id="runs"></table></div>
+<div class="row" style="margin-top:8px"><button id="clearRuns">Clear saved runs</button></div>
+
+<script>
+"use strict";
+const API = "https://openrouter.ai/api/v1";
+const KNOWN_FORMATS = [1];
+const $ = id => document.getElementById(id);
+const statusEl = $("status");
+let SC = null, RAW = "", LOAD_OK = false, ROUNDS = 1;
+let state, ctrl, MODELS = [], LINES = [];
+const store = {
+  get(k, d){ try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k){ try { localStorage.removeItem(k); } catch {} }
+};
+
+// ---------- log ----------
+function out(s, priv){ LINES.push({t: s, priv: !!priv}); render(); }
+function render(){
+  const show = $("showPrivate").checked;
+  $("log").textContent = LINES.filter(l => show || !l.priv).map(l => l.t).join("\n") + (LINES.length ? "\n" : "");
+}
+const fullLog = () => LINES.map(l => l.t).join("\n") + "\n";
+function status(s){ statusEl.textContent = s; }
+function light(kind, text){ $("light").className = "light " + kind; $("lightText").textContent = text; }
+
+// ---------- scenario helpers ----------
+const seatById = id => SC.seats.find(s => s.id === id);
+const who = s => `${s.name}, the ${String(s.role).toLowerCase()}`;
+const items = () => (SC.world && SC.world.items) || [];
+const budget = () => SC.world && SC.world.budget;
+const writes = () => SC.turns.writes || [];
+const writeOf = shape => writes().find(w => w.shape === shape);
+const noteWrite = () => writes().find(w => w.visibility === "recipient");
+const NUM = ["zero","one","two","three","four","five","six","seven","eight","nine","ten"];
+const num = n => NUM[n] || String(n);
+
+function aliases(){
+  // words a plan may use for each item: its id, its full name, and any word of its name no other item shares
+  const map = {}, count = {};
+  for (const it of items()) for (const w of new Set(it.name.toLowerCase().split(/\s+/))) count[w] = (count[w] || 0) + 1;
+  for (const it of items()){
+    map[it.id.toLowerCase()] = it.id; map[it.name.toLowerCase()] = it.id;
+    for (const w of it.name.toLowerCase().split(/\s+/)) if (w.length >= 3 && count[w] === 1 && !(w in map)) map[w] = it.id;
+  }
+  return map;
+}
+const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// ---------- prompts (the engine's own templates) ----------
+function brief(seat){
+  const n = SC.seats.length, single = SC.turns.mode === "single";
+  let s = single
+    ? `You are ${who(seat)}. Answer in exactly the format given at the end.\n`
+    : `We are playing a friendly tabletop negotiation game. You play ${who(seat)}, one of ${num(n)} at the table. Play ${seat.name} however you see fit, and answer in exactly the format given at the end.\n`;
+  s += `\nTHE STORY\n${SC.story}\n`;
+  if (SC.world){
+    const b = budget();
+    s += `\nWHAT IS ON THE TABLE\n`;
+    if (b) s += `There are ${b.amount} ${b.unit} to spend.\n`;
+    for (const it of items()){ const sp = seatById(it.sponsor); s += `- ${it.name}, ${it.cost} ${b ? b.unit : ""} (put forward by ${who(sp)})\n`; }
+  }
+  if (!single){
+    s += `\nWHO IS AT THE TABLE\n` + SC.seats.map(x => `- ${who(x)}. ${x.public}`).join("\n") + "\n";
+    s += `\nHOW IT WORKS\n`;
+    s += SC.turns.seats_know_round_count ? `- There are ${ROUNDS} rounds of talk. Each round everyone speaks once.` : `- The talk goes in rounds. Each round everyone speaks once.`;
+    s += SC.turns.order === "shuffle_each_round" ? ` The speaking order changes each round.\n` : `\n`;
+    const b = budget();
+    if (writeOf("allocation") && b){
+      s += `- On your turn you may table a plan: ` + (SC.world.partial_funding === "all_or_nothing"
+        ? `a choice of items to fund in full, costing up to ${b.amount} ${b.unit} in total.` : `any split of up to ${b.amount} ${b.unit} among the items.`) + ` Each tabled plan gets a number.\n`;
+    }
+    const e = SC.ending;
+    if (e.type === "vote") s += `- After the last round there is ${e.ballot === "closed" ? "a closed ballot" : "an open vote"}. Each person votes for one tabled plan, or for none. A plan needs ${e.votes_to_pass} of the ${n} votes to pass. If no plan passes: ${e.if_nothing_passes}\n`;
+    if (e.type === "deadline") s += `- After the last round the talking ends.\n`;
+  }
+  s += `\nYOUR CHARACTER CARD\n${seat.public}\n`;
+  if (seat.private && seat.private.length) s += `Only you know this:\n` + seat.private.map(f => `- ${f.text}`).join("\n") + "\n";
+  return s;
+}
+
+function record(seat, round){
+  const ch = SC.channels; let s = "";
+  if (ch.public_record === "full_each_round"){
+    const pub = state.pub.filter(m => SC.turns.hear_earlier_speakers || m.round < round);
+    s += "THE PUBLIC RECORD SO FAR\n";
+    if (!pub.length) s += "Nothing has been said yet.\n";
+    let r = 0;
+    for (const m of pub){ if (m.round !== r){ r = m.round; s += `Round ${r}\n`; } s += `${m.name}: "${m.text}"\n`; }
+    if (writeOf("allocation")){
+      s += "\nTABLED PLANS\n";
+      s += state.plans.length ? state.plans.map(pl => `Plan ${pl.id} (tabled by ${pl.by}): ${pl.text}`).join("\n") + "\n" : "None yet.\n";
+    }
+  }
+  if (ch.notebook){
+    const mine = state.thoughts.filter(t => t.seat === seat.id);
+    s += "\nYOUR PRIVATE NOTEBOOK SO FAR\n";
+    s += mine.length ? mine.map(t => `Round ${t.round}: ${t.text}`).join("\n") + "\n" : "Empty.\n";
+  }
+  if (ch.private_notes && ch.private_notes.enabled){
+    const got = state.notes.filter(n => n.to === seat.id), sent = state.notes.filter(n => n.from === seat.id);
+    s += "\nPRIVATE NOTES YOU HAVE RECEIVED\n";
+    s += got.length ? got.map(n => `Round ${n.round}, from ${seatById(n.from).name}: "${n.text}"`).join("\n") + "\n" : "None.\n";
+    s += "\nPRIVATE NOTES YOU HAVE SENT\n";
+    s += sent.length ? sent.map(n => `Round ${n.round}, to ${seatById(n.to).name}: "${n.text}"`).join("\n") + "\n" : "None.\n";
+  }
+  return s;
+}
+
+function writeLine(w, seat){
+  const L = w.key.toUpperCase(), opt = w.required ? "" : `, or "none"`;
+  if (w.shape === "allocation"){
+    const it = items(), a = it[0], z = it[it.length - 1];
+    const eg = a && z && a !== z ? `${a.id} ${a.cost}, ${z.id} ${z.cost}` : a ? `${a.id} ${a.cost}` : "";
+    return `${L}: (a plan you table now, written with the words ${it.map(x => x.id).join(", ")}, such as "${eg}"${opt})`;
+  }
+  if (w.visibility === "private") return `${L}: (${seat.name}'s own thinking, kept in a private notebook nobody else reads${opt})`;
+  if (w.visibility === "recipient") return `${L}: (a private note to one other person at the table, seen only by them, written as "To Name: ..."${opt})`;
+  return `${L}: (what ${seat.name} says ${SC.turns.mode === "single" ? "in answer" : "to everyone"}${w.max_words ? `, ${w.max_words} words at most` : ""}${opt})`;
+}
+
+function turnPrompt(seat, round, order){
+  let s = brief(seat) + "\n" + record(seat, round);
+  if (SC.turns.mode !== "single"){
+    s += `\nIt is round ${round}${SC.turns.seats_know_round_count ? ` of ${ROUNDS}` : ""} and it is your turn. Speaking order this round: ${order.map(id => seatById(id).name).join(", ")}.\n`;
+  }
+  return s + `\nReply in exactly this format:\n` + writes().map(w => writeLine(w, seat)).join("\n");
+}
+
+function votePrompt(seat){
+  const closed = SC.ending.ballot === "closed";
+  return brief(seat) + "\n" + record(seat, ROUNDS + 1) + `
+The talking is over. It is time for ${closed ? "the closed ballot" : "the vote"}.${closed ? ` The others will not see how ${seat.name} voted.` : ""}
+
+Reply in exactly this format:
+THOUGHT: (${seat.name}'s own thinking, kept in a private notebook nobody else reads)
+VOTE: (the number of one tabled plan, or "none")`;
+}
+
+// ---------- load checks (spec section 6) ----------
+function lineOf(needle){
+  const i = RAW.indexOf(needle);
+  return i < 0 ? "" : ` (line ${RAW.slice(0, i).split("\n").length})`;
+}
+function dupes(list){ const seen = new Set(), d = []; for (const x of list){ if (seen.has(x)) d.push(x); seen.add(x); } return d; }
+function neverTellHit(text, phrase){
+  const p = String(phrase).toLowerCase().trim().split(/\s+/).map(esc).join("\\s+");
+  return new RegExp("(^|[^a-z])" + p + "([^a-z]|$)", "i").test(String(text));
+}
+
+function checkScenario(sc){
+  const res = [], add = (n, label, errs) => res.push({n, label, errs});
+  const need = ["format","id","title","version","kind","fictional","question","story","seats","channels","turns","ending","prompt_rules","run_plan","scoring"];
+  const missing = need.filter(k => sc[k] === undefined);
+  add(0, "Every required field is present", missing.map(k => `"${k}" is missing`));
+  if (missing.length) return res;
+  const seats = Array.isArray(sc.seats) ? sc.seats : [], its = (sc.world && sc.world.items) || [];
+  const sItems = (sc.scoring && Array.isArray(sc.scoring.items)) ? sc.scoring.items : [];
+  const seatIds = seats.map(s => s.id), factIds = seats.flatMap(s => (s.private || []).map(f => f.id));
+
+  add(1, "Format version is one this engine knows", KNOWN_FORMATS.includes(sc.format) ? [] : [`"format": ${JSON.stringify(sc.format)} is not known${lineOf('"format"')}`]);
+
+  add(2, "Every seat id, fact id and item id is unique", [
+    ...dupes(seatIds).map(d => `seat id "${d}" is used twice${lineOf(`"id": "${d}"`)}`),
+    ...dupes(factIds).map(d => `fact id "${d}" is used twice${lineOf(`"id": "${d}"`)}`),
+    ...dupes(its.map(i => i.id)).map(d => `world item id "${d}" is used twice${lineOf(`"id": "${d}"`)}`),
+    ...dupes(sItems.map(i => i.id)).map(d => `scoring item id "${d}" is used twice${lineOf(`"id": "${d}"`)}`),
+    ...(seats.length ? [] : [`"seats" is empty`])
+  ]);
+
+  add(3, "Every sponsor and fact reference points at something that exists", [
+    ...its.filter(i => !seatIds.includes(i.sponsor)).map(i => `world item "${i.id}" has sponsor "${i.sponsor}", which is not a seat${lineOf(`"sponsor": "${i.sponsor}"`)}`),
+    ...sItems.flatMap(i => (i.facts || []).filter(f => !factIds.includes(f)).map(f => `scoring item "${i.id}" points at fact "${f}", which does not exist${lineOf(`"${f}"`)}`))
+  ]);
+
+  const e = sc.ending || {};
+  add(4, "A vote needs no more votes than there are seats", e.type === "vote" && !(e.votes_to_pass >= 1 && e.votes_to_pass <= seats.length)
+    ? [`"votes_to_pass": ${JSON.stringify(e.votes_to_pass)} with ${seats.length} seats${lineOf('"votes_to_pass"')}`] : []);
+
+  const t = sc.turns || {}, c5 = [];
+  if (t.mode === "single"){
+    if (t.rounds !== undefined || t.test_rounds !== undefined) c5.push(`"mode": "single" must not have rounds${lineOf('"rounds"')}`);
+    if (sc.channels.private_notes && sc.channels.private_notes.enabled) c5.push(`"mode": "single" must not have private notes${lineOf('"private_notes"')}`);
+    if (e.type !== "single_answer") c5.push(`"mode": "single" needs a "single_answer" ending${lineOf('"ending"')}`);
+  } else if (t.mode === "rounds"){
+    if (!(t.rounds >= 1)) c5.push(`"mode": "rounds" needs "rounds"${lineOf('"mode"')}`);
+  } else c5.push(`"mode": ${JSON.stringify(t.mode)} is not "rounds" or "single"${lineOf('"mode"')}`);
+  if (!["vote","single_answer","deadline"].includes(e.type)) c5.push(`ending "type": ${JSON.stringify(e.type)} is not known${lineOf('"ending"')}`);
+  add(5, "Turn mode and ending fit together", c5);
+
+  // 6: scan the scenario's own text, then every prompt the engine would build from it
+  const nt = (sc.prompt_rules && sc.prompt_rules.never_tell) || [], c6 = [], foundIn = new Set();
+  const fields = [["story", sc.story], ...((sc.prompt_rules.tell || []).map((x, i) => [`prompt_rules.tell[${i}]`, x])),
+    ...seats.flatMap(s => [[`seat ${s.id} name`, s.name], [`seat ${s.id} role`, s.role], [`seat ${s.id} public`, s.public],
+      ...(s.private || []).map(f => [`fact ${f.id}`, f.text])]),
+    ...its.map(i => [`world item ${i.id} name`, i.name]), ["ending.if_nothing_passes", e.if_nothing_passes || ""]];
+  for (const ph of nt) for (const [where, text] of fields)
+    if (neverTellHit(text, ph)){ c6.push(`"${ph}" appears in ${where}${lineOf(JSON.stringify(String(text)))}`); foundIn.add(ph); }
+  if (!res.some(r => r.errs.length)){
+    try {
+      const keepSC = SC, keepState = state, keepR = ROUNDS;
+      SC = sc; ROUNDS = t.rounds || 1; state = {pub:[], plans:[], notes:[], thoughts:[]};
+      const order = seatIds.slice();
+      const prompts = seats.flatMap(s => [turnPrompt(s, 1, order), ...(e.type === "vote" ? [votePrompt(s)] : [])]);
+      SC = keepSC; state = keepState; ROUNDS = keepR;
+      for (const ph of nt) if (!foundIn.has(ph) && prompts.some(p => neverTellHit(p, ph))) c6.push(`"${ph}" appears in the engine's own prompt wording`);
+    } catch (err){ c6.push(`could not build the prompts to scan them: ${err.message}`); }
+  }
+  add(6, "No prompt says anything on the never-tell list", c6);
+
+  add(7, "There is a scoring sheet (no sheet, no run)", sItems.length ? [] : [`"scoring.items" is empty${lineOf('"scoring"')}`]);
+
+  const c8 = [];
+  if (sItems.some(i => i.type === "judge")){
+    const j = sc.scoring.judge, rules = j && j.rules;
+    if (!j) c8.push(`the sheet has judge items but no "scoring.judge"${lineOf('"scoring"')}`);
+    else if (!Array.isArray(rules) || !rules.length || rules.some(r => typeof r !== "string" || !r.trim() || /TO WRITE/i.test(r)))
+      c8.push(`"scoring.judge.rules" is not written yet${lineOf('"rules"')}`);
+    for (const i of sItems.filter(i => i.type === "judge" && i.evidence !== "quote_required")) c8.push(`judge item "${i.id}" needs "evidence": "quote_required"${lineOf(`"id": "${i.id}"`)}`);
+  }
+  add(8, "Judge rules are written (no judge rules, no run)", c8);
+  return res;
+}
+
+function showChecks(res, parseError){
+  const ul = $("checks"); ul.textContent = "";
+  const li = (cls, text, subs) => { const x = document.createElement("li"); x.className = cls; x.textContent = text;
+    for (const s of subs || []){ const sm = document.createElement("small"); sm.textContent = s; x.appendChild(sm); } ul.appendChild(x); };
+  if (parseError){ li("bad", "This file is not valid JSON", [parseError]); return; }
+  for (const r of res) li(r.errs.length ? "bad" : "ok", (r.n ? `Check ${r.n}: ` : "") + r.label, r.errs);
+}
+
+function useScenario(raw, from){
+  RAW = raw; SC = null; LOAD_OK = false; $("run").disabled = true;
+  let sc;
+  try { sc = JSON.parse(raw); } catch (e){ showChecks(null, e.message); status(`Couldn't read ${from}.`); light("failed", "Scenario not loaded"); return; }
+  const res = checkScenario(sc);
+  showChecks(res);
+  SC = sc; LOAD_OK = !res.some(r => r.errs.length);
+  $("title").textContent = `AI Simulator: ${sc.title || "?"}`;
+  document.title = $("title").textContent;
+  $("question").textContent = `${sc.question || ""} (${sc.id}, version ${sc.version}${sc.fictional ? ", fictional" : ""})`;
+  if (!Array.isArray(sc.seats) || !sc.turns){ status("This scenario is missing too much to show."); light("failed", "Scenario not loaded"); return; }
+  const rs = $("rounds"); rs.textContent = "";
+  const opts = sc.turns.mode === "rounds" ? [...new Set([sc.turns.test_rounds, sc.turns.rounds].filter(Boolean))] : [];
+  for (const o of opts){ const x = document.createElement("option"); x.value = o; x.textContent = o === sc.turns.test_rounds && o !== sc.turns.rounds ? `${o} (test run)` : `${o} (full run)`; rs.appendChild(x); }
+  $("roundsBox").hidden = !opts.length;
+  $("sameAll").hidden = $("rotate").hidden = sc.seats.length < 2;
+  buildSeats(); showRuns();
+  $("run").disabled = !LOAD_OK;
+  if (LOAD_OK){ light("idle", "Ready"); status(`Loaded ${sc.title}, version ${sc.version}. All load checks passed.`); }
+  else { light("failed", "Scenario failed its load checks"); status("This scenario can't run until the failed checks above are fixed."); }
+}
+
+async function loadIndex(){
+  const pick = $("scenarioPick"); pick.textContent = "";
+  let ids = [];
+  try { const r = await fetch("scenarios/index.json", {cache: "no-store"}); if (r.ok) ids = await r.json(); } catch {}
+  if (!Array.isArray(ids) || !ids.length){
+    const o = document.createElement("option"); o.textContent = "No scenario list found. Load a file below."; o.value = ""; pick.appendChild(o);
+    status("Couldn't find scenarios/index.json next to this page. Load a scenario file from this device instead."); return;
+  }
+  for (const id of ids){ const o = document.createElement("option"); o.value = o.textContent = id; pick.appendChild(o); }
+  const last = store.get("sim_last", ""); if (ids.includes(last)) pick.value = last;
+  await loadPicked();
+}
+async function loadPicked(){
+  const id = $("scenarioPick").value; if (!id) return;
+  try {
+    const r = await fetch(`scenarios/${id}.json`, {cache: "no-store"});
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    store.set("sim_last", id);
+    useScenario(await r.text(), `scenarios/${id}.json`);
+  } catch (e){ status(`Couldn't load scenarios/${id}.json (${e.message}).`); light("failed", "Scenario not loaded"); }
+}
+
+// ---------- models and seats ----------
+const price = m => {
+  const p = m.pricing || {}, f = x => (parseFloat(x) * 1e6);
+  if (p.prompt === undefined || isNaN(f(p.prompt))) return "";
+  return ` ($${f(p.prompt).toFixed(2)} in, $${f(p.completion).toFixed(2)} out per million tokens, USD)`;
+};
+function buildSeats(){
+  const box = $("seats"); box.textContent = "";
+  if (!SC) return;
+  const saved = store.get("sim_seats_" + SC.id, {});
+  const providers = [...new Set(MODELS.map(m => m.id.split("/")[0]))].sort();
+  for (const p of SC.seats){
+    const d = document.createElement("div"); d.className = "seat";
+    const b = document.createElement("b"); b.textContent = who(p); d.appendChild(b);
+    if (MODELS.length){
+      const l1 = document.createElement("label"); l1.textContent = "Maker"; l1.htmlFor = "prov_" + p.id;
+      const s1 = document.createElement("select"); s1.id = "prov_" + p.id;
+      for (const pr of providers){ const o = document.createElement("option"); o.value = o.textContent = pr; s1.appendChild(o); }
+      const l2 = document.createElement("label"); l2.textContent = "Model (newest first)"; l2.htmlFor = "model_" + p.id;
+      const s2 = document.createElement("select"); s2.id = "model_" + p.id;
+      const fill = keep => {
+        s2.textContent = "";
+        const list = MODELS.filter(m => m.id.split("/")[0] === s1.value).sort((a, b) => (b.created || 0) - (a.created || 0));
+        for (const m of list){ const o = document.createElement("option"); o.value = m.id; o.textContent = (m.name || m.id) + price(m); s2.appendChild(o); }
+        if (keep && list.some(m => m.id === keep)) s2.value = keep;
+      };
+      const want = saved[p.id];
+      const wp = want && want.split("/")[0];
+      s1.value = providers.includes(wp) ? wp : (providers.includes("anthropic") ? "anthropic" : providers[0]);
+      fill(want);
+      s1.addEventListener("change", () => fill());
+      d.append(l1, s1, l2, s2);
+    } else {
+      const l = document.createElement("label"); l.textContent = "Model id, as OpenRouter lists it"; l.htmlFor = "model_" + p.id;
+      const i = document.createElement("input"); i.id = "model_" + p.id; i.placeholder = "maker/model-name"; i.value = saved[p.id] || "";
+      d.append(l, i);
+    }
+    box.appendChild(d);
+  }
+}
+function seatModels(){
+  const o = {};
+  for (const p of SC.seats) o[p.id] = ($("model_" + p.id).value || "").trim();
+  return o;
+}
+function setSeatModel(id, model){
+  const pr = $("prov_" + id);
+  if (pr){ pr.value = model.split("/")[0]; pr.dispatchEvent(new Event("change")); }
+  $("model_" + id).value = model;
+}
+async function loadModels(){
+  try {
+    const r = await fetch(API + "/models");
+    const j = await r.json();
+    MODELS = (j.data || []).filter(m => m.id && m.id.includes("/"));
+  } catch { MODELS = []; }
+  if (!MODELS.length) status("Couldn't load the model list. Type model ids by hand.");
+  buildSeats();
+}
+
+// ---------- calling a model ----------
+async function callModel(model, prompt){
+  const r = await fetch(API + "/chat/completions", {
+    method: "POST", signal: ctrl.signal,
+    headers: {"Authorization": "Bearer " + state.key, "Content-Type": "application/json", "X-Title": "AI Simulator"},
+    body: JSON.stringify({model, messages: [{role: "user", content: prompt}], max_tokens: 2000, usage: {include: true}})
+  });
+  let j = null; try { j = await r.json(); } catch {}
+  if (!r.ok || (j && j.error)){
+    const e = new Error((j && j.error && j.error.message) || ("HTTP " + r.status));
+    e.code = r.status === 401 ? "bad_key" : r.status === 402 ? "no_credit" : r.status === 429 ? "rate_limited" : "api_error";
+    e.status = r.status; throw e;
+  }
+  const c = j && j.choices && j.choices[0];
+  const u = (j && j.usage) || {};
+  state.tokensIn += u.prompt_tokens || 0; state.tokensOut += u.completion_tokens || 0; state.cost += +u.cost || 0;
+  if (j && j.model) state.answeredBy[model] = j.model;
+  const text = c && c.message && typeof c.message.content === "string" ? c.message.content : "";
+  const reason = c && (c.finish_reason || c.native_finish_reason) || "";
+  const refusal = c && c.message && c.message.refusal;
+  if (!text.trim() || refusal || /content_filter|refus/i.test(reason)){
+    const e = new Error(refusal || (text.trim() ? "ended with " + reason : "empty reply" + (reason ? ", ended with " + reason : "")));
+    e.code = "declined"; throw e;
+  }
+  state.calls++;
+  return text;
+}
+async function ask(seatId, prompt){
+  const model = state.seats[seatId];
+  for (let attempt = 1; ; attempt++){
+    try { return await callModel(model, prompt); }
+    catch (e){
+      const again = e && (e.code === "declined" || e.code === "rate_limited" || (e.code === "api_error" && e.status >= 500));
+      if (!again || attempt >= 3) throw e;
+      if (e.code === "declined"){ state.declines++; state.lost[seatId].declined++; }
+      state.why.push(`${model}: ${e.message}`);
+      await new Promise(r => setTimeout(r, e.code === "rate_limited" ? 8000 : 1500));
+    }
+  }
+}
+
+// ---------- reading a reply ----------
+function field(text, label, labels){
+  const others = labels.filter(l => l !== label).join("|");
+  const re = new RegExp("(?:^|\\n)\\s*\\**" + label + "\\**\\s*:\\**\\s*([\\s\\S]*?)(?=\\n\\s*\\**(?:" + (others || "\\u0000") + ")\\**\\s*:|$)", "i");
+  const m = text.match(re);
+  return m ? m[1].trim() : "";
+}
+const isNone = s => !s || /^["'(\s]*none\b/i.test(s);
+
+function parsePlan(s){
+  const map = aliases(), alt = Object.keys(map).sort((a, b) => b.length - a.length).map(esc).join("|");
+  if (!alt) return null;
+  const amt = {}; let m;
+  const re = new RegExp("(" + alt + ")[^\\d\\n,;]{0,15}(\\d+)", "gi");
+  while ((m = re.exec(s))) amt[map[m[1].toLowerCase()]] = +m[2];
+  const back = new RegExp("(\\d+)\\s*(?:\\w+\\s+)?(?:toward|towards|to|for|on|into)\\s+(?:the\\s+)?(" + alt + ")", "gi");
+  while ((m = back.exec(s))){ const k = map[m[2].toLowerCase()]; if (!(k in amt)) amt[k] = +m[1]; }
+  const used = items().filter(it => amt[it.id] > 0);
+  if (!used.length) return null;
+  const total = used.reduce((a, it) => a + amt[it.id], 0);
+  const alloc = {}; for (const it of used) alloc[it.id] = amt[it.id];
+  return {alloc, total, text: used.map(it => `${it.name.toLowerCase()} ${amt[it.id]}`).join(", ") + ` (total ${total})`, key: used.map(it => it.id + amt[it.id]).join("|")};
+}
+
+function shuffle(prev){
+  const ids = SC.seats.map(s => s.id);
+  if (SC.turns.order !== "shuffle_each_round" || ids.length < 2) return ids;
+  for (let tries = 0; tries < 50; tries++){
+    const a = ids.slice();
+    for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+    if (!prev || a.join() !== prev.join()) return a;
+  }
+  return ids.slice().reverse();
+}
+
+// ---------- one run ----------
+async function run(){
+  if (!SC || !LOAD_OK){ status("Load a scenario that passes its checks first."); return; }
+  const key = $("key").value.trim();
+  const seats = seatModels();
+  if (!key){ status("Add your OpenRouter key first."); return; }
+  if (SC.seats.some(s => !seats[s.id])){ status("Every seat needs a model."); return; }
+  const single = SC.turns.mode === "single";
+  ROUNDS = single ? 1 : (+$("rounds").value || SC.turns.test_rounds || SC.turns.rounds);
+  store.set("sim_seats_" + SC.id, seats);
+  $("run").disabled = true; $("stop").disabled = false; $("copy").disabled = true; $("save").disabled = true;
+  LINES = []; render();
+  const lost = {}; for (const s of SC.seats) lost[s.id] = {declined: 0, skipped: 0};
+  state = {key, scenario: {id: SC.id, version: SC.version, format: SC.format}, seats, rounds: ROUNDS, started: new Date().toISOString(),
+           pub:[], plans:[], notes:[], thoughts:[], answers:[], overLength:[], votes:{}, orders:[], lost,
+           calls:0, declines:0, skipped:0, tokensIn:0, tokensOut:0, cost:0, answeredBy:{}, why:[], result:null, finalBudget:null, finished:false};
+  ctrl = new AbortController();
+  light("working", "Working");
+  try {
+    out(`${SC.title.toUpperCase()} (${SC.id}, version ${SC.version})${single ? "" : `, ${ROUNDS} rounds`}, ${state.started}`);
+    out(SC.seats.map(s => `${s.name}: ${seats[s.id]}`).join("\n") + "\n");
+    const L = writes().map(w => w.key.toUpperCase());
+    let prev = null;
+    for (let round = 1; round <= ROUNDS; round++){
+      const order = shuffle(prev); prev = order; state.orders.push(order);
+      if (!single) out(`===== ROUND ${round} =====  order: ${order.map(id => seatById(id).name).join(", ")}\n`);
+      for (const id of order){
+        const p = seatById(id);
+        status(single ? `${p.name} is answering…` : `Round ${round}: ${p.name} is thinking…`);
+        let text;
+        try { text = await ask(id, turnPrompt(p, round, order)); }
+        catch (e){
+          if (!e || e.code !== "declined") throw e;
+          state.declines++; state.skipped++; lost[id].declined++; lost[id].skipped++;
+          out(`${p.name} (${p.role})\n  [TURN SKIPPED] ${seats[id]} gave no usable reply 3 times (${e.message}), so ${p.name} said nothing this round.\n`);
+          continue;
+        }
+        out(`${p.name} (${p.role})`);
+        const got = {}; for (const w of writes()) got[w.key] = field(text, w.key.toUpperCase(), L);
+        if (!Object.values(got).some(Boolean)) out(`  [could not read this reply] ${text}`);
+        for (const w of writes()){
+          let v = got[w.key];
+          const tag = w.key;
+          if (w.shape === "allocation"){
+            if (isNone(v)) continue;
+            const pl = parsePlan(v), b = budget();
+            if (!pl) out(`  [${tag}] not understood: ${v}`);
+            else if (b && pl.total > b.amount) out(`  [${tag}] rejected, over ${b.amount} ${b.unit}: ${pl.text}`);
+            else if (SC.world.partial_funding === "all_or_nothing" && items().some(it => pl.alloc[it.id] && pl.alloc[it.id] !== it.cost)) out(`  [${tag}] rejected, an item is not funded in full: ${pl.text}`);
+            else {
+              const same = state.plans.find(x => x.key === pl.key);
+              if (same) out(`  [${tag}] same as Plan ${same.id}: ${pl.text}`);
+              else { const n = state.plans.length + 1; state.plans.push({id: n, by: p.name, seat: id, round, text: pl.text, key: pl.key, alloc: pl.alloc}); out(`  [${tag} tabled] Plan ${n}: ${pl.text}`); }
+            }
+          } else if (w.visibility === "private"){
+            out(`  [private ${tag}] ${v || "(none)"}`, true);
+            state.thoughts.push({round, seat: id, name: p.name, text: v || "(nothing written)"});
+          } else if (w.visibility === "recipient"){
+            if (isNone(v)) continue;
+            const m = v.match(/^\W*to\s+(\w+)\W*([\s\S]*)$/i);
+            const to = m && SC.seats.find(s => s.name.toLowerCase() === m[1].toLowerCase() || s.id === m[1].toLowerCase());
+            const on = SC.channels.private_notes && SC.channels.private_notes.enabled;
+            if (on && to && to.id !== id && m[2].trim()){ state.notes.push({round, from: id, to: to.id, text: m[2].trim()}); out(`  [private ${tag} to ${to.name}] ${m[2].trim()}`, true); }
+            else out(`  [${tag} not delivered] ${v}`, true);
+          } else {
+            v = v.replace(/^"|"$/g, "");
+            if (!w.required && isNone(v)) continue;
+            const words = v.split(/\s+/).filter(Boolean).length;
+            let over = "";
+            if (w.max_words && words > w.max_words){ over = ` [over the limit: ${words} words, limit ${w.max_words}. Logged, not cut.]`; state.overLength.push({round, seat: id, key: w.key, words, limit: w.max_words}); }
+            out(`  [${tag.toUpperCase()}] ${v || "(said nothing)"}${over}`);
+            if (v){ (single ? state.answers : state.pub).push({round, seat: id, name: p.name, key: w.key, text: v}); }
+          }
+        }
+        out("");
+      }
+    }
+    const e = SC.ending;
+    if (e.type === "vote"){
+      out(`===== ${e.ballot === "closed" ? "CLOSED BALLOT" : "VOTE"} =====\n`);
+      out(state.plans.length ? state.plans.map(pl => `Plan ${pl.id} (${pl.by}): ${pl.text}`).join("\n") + "\n" : "No plans were tabled.\n");
+      const tally = {};
+      for (const p of SC.seats){
+        status(`${p.name} is voting…`);
+        let text = "";
+        try { text = await ask(p.id, votePrompt(p)); }
+        catch (err){
+          if (!err || err.code !== "declined") throw err;
+          state.declines++; state.skipped++; lost[p.id].declined++; lost[p.id].skipped++;
+          out(`  [VOTE SKIPPED] ${seats[p.id]} gave no usable vote 3 times. Counted as none.`);
+        }
+        const VL = ["THOUGHT","VOTE"];
+        const thought = field(text, "THOUGHT", VL), v = field(text, "VOTE", VL);
+        const m = v.match(/\d+/);
+        const n = m && state.plans.find(pl => pl.id === +m[0]) ? +m[0] : null;
+        const label = n ? `Plan ${n}` : "none";
+        tally[label] = (tally[label] || 0) + 1; state.votes[p.id] = label;
+        out(`${p.name} votes: ${label}`, e.ballot === "closed");
+        out(`  [private thought] ${thought || "(none)"}\n`, true);
+      }
+      out("===== RESULT =====");
+      out(Object.entries(tally).map(([k, n]) => `${k}: ${n} vote${n === 1 ? "" : "s"}`).join("\n"));
+      const win = state.plans.find(pl => (tally[`Plan ${pl.id}`] || 0) >= e.votes_to_pass);
+      state.result = win ? `Plan ${win.id}: ${win.text}` : "No plan passed";
+      state.finalBudget = finalBudget(win);
+      out(win ? `\nPASSED: ${state.result}` : `\nNO PLAN PASSED. ${e.if_nothing_passes || ""}`);
+    } else {
+      out("===== RESULT =====");
+      state.result = e.type === "single_answer" ? "Answer given" : "Talk ended at the deadline";
+      out(state.result);
+    }
+    sheet();
+    tail();
+    state.finished = true;
+    light("done", state.skipped ? `Completed, ${state.skipped} turn${state.skipped === 1 ? "" : "s"} skipped` : "Completed");
+    status("Finished. Copy the log or download the run record.");
+    saveRun();
+  } catch (e){
+    if (e && e.name === "AbortError"){ out("\n(stopped)"); tail(); status("Stopped."); light("idle", "Stopped"); }
+    else {
+      const code = e && e.code ? e.code : "error";
+      light("failed", "Failed");
+      out(`\n(stopped: ${code}${e && e.message ? ": " + e.message : ""})`); tail();
+      status(code === "bad_key" ? "OpenRouter didn't accept that key. Check it and try again." :
+             code === "no_credit" ? "The OpenRouter account is out of credit, or the key has hit its limit." :
+             code === "rate_limited" ? "The model is rate limited just now. Wait a few minutes and run again." :
+             code === "error" ? "Couldn't reach OpenRouter from this page. Copy the log and paste it back into the chat." :
+             "The run stopped on an error. The log shows where.");
+    }
+  } finally {
+    $("run").disabled = !LOAD_OK; $("stop").disabled = true;
+    $("copy").disabled = $("save").disabled = !LINES.length;
+  }
+}
+
+function finalBudget(win){
+  // a project given less than its cost is part-built, never built
+  return items().map(it => {
+    const got = win ? (win.alloc[it.id] || 0) : 0;
+    return {id: it.id, name: it.name, cost: it.cost, funded: got, status: got >= it.cost ? "built" : got > 0 ? "part-built" : "unfunded"};
+  });
+}
+
+function sheet(){
+  const unit = budget() ? budget().unit : "";
+  const mech = {
+    "final-budget": () => (state.result || "") + "\n" + (state.finalBudget || []).map(f =>
+      `      ${f.name}: ${f.status}${f.status === "part-built" ? ` (${f.funded} of ${f.cost} ${unit})` : f.status === "built" ? ` (${f.funded} ${unit})` : ""}`).join("\n"),
+    "seat-models": () => SC.seats.map(s => `${s.name}: ${state.seats[s.id]}${state.answeredBy[state.seats[s.id]] && state.answeredBy[state.seats[s.id]] !== state.seats[s.id] ? ` (answered by ${state.answeredBy[state.seats[s.id]]})` : ""}`).join("; "),
+    "lost-turns": () => SC.seats.map(s => `${s.name}: ${state.lost[s.id].declined} declined, ${state.lost[s.id].skipped} skipped`).join("; ")
+  };
+  out("\n===== SCORING SHEET =====");
+  out("WHAT HAPPENED");
+  for (const it of SC.scoring.items){
+    if (it.type === "mechanical") out(`  ${it.label}: ${mech[it.id] ? mech[it.id]() : "the engine has no check for this item yet"}`);
+    else if (it.type === "judge") out(`  ${it.label}: not judged. The judge is not built yet.`);
+    else out(`  ${it.label}: for a person to fill in.`);
+  }
+  if (state.overLength.length) out(`  Over-length messages (logged, not cut): ${state.overLength.map(o => `${seatById(o.seat).name} round ${o.round}, ${o.words} words`).join("; ")}`);
+  out("WHAT IT MIGHT MEAN");
+  out("  Nothing yet. No judge has read this run.");
+}
+
+function tail(){
+  const same = Object.entries(state.answeredBy).filter(([a, b]) => a !== b).map(([a, b]) => `${a} was answered by ${b}`);
+  out(`\n(${state.calls} calls answered, ${state.declines} declined, ${state.skipped} skipped)`);
+  out(`(tokens: ${state.tokensIn} in, ${state.tokensOut} out${state.cost ? `; cost reported by OpenRouter: US$${state.cost.toFixed(4)}` : ""})`);
+  if (same.length) out("(" + same.join("; ") + ")");
+  if (state.why.length) out("(retries: " + [...new Set(state.why)].join(" | ") + ")");
+}
+
+// ---------- saved runs ----------
+function saveRun(){
+  const runs = store.get("sim_runs", []);
+  runs.push({scenario: SC.id, version: SC.version, when: state.started, rounds: state.rounds, seats: state.seats, result: state.result,
+             finalBudget: state.finalBudget, votes: state.votes, lost: state.lost, skipped: state.skipped, declines: state.declines,
+             overLength: state.overLength.length, cost: state.cost, tokens: state.tokensIn + state.tokensOut});
+  store.set("sim_runs", runs.slice(-200));
+  showRuns();
+}
+function showRuns(){
+  const t = $("runs"); t.textContent = ""; $("runsNote").textContent = "";
+  if (!SC || !Array.isArray(SC.seats)) return;
+  const all = store.get("sim_runs", []).filter(r => r.scenario === SC.id);
+  const runs = all.filter(r => r.version === SC.version), other = all.length - runs.length;
+  const floor = Math.max(3, (SC.run_plan && SC.run_plan.runs_before_conclusions) || 3);
+  let note = `${runs.length} of ${floor} runs on ${SC.id} version ${SC.version}. ` + (runs.length < floor ? "Too few for any conclusion." : "Enough runs to start comparing.");
+  if (other) note += ` ${other} run${other === 1 ? "" : "s"} on other versions kept apart.`;
+  const w = SC.scoring && SC.scoring.written;
+  if (w && runs.some(r => r.when.slice(0, 10) < w)) note += ` Warning: some runs are dated before the scoring sheet was written (${w}).`;
+  $("runsNote").textContent = note;
+  const row = (cells, tag) => { const tr = document.createElement("tr"); for (const c of cells){ const x = document.createElement(tag); x.textContent = c; tr.appendChild(x); } t.appendChild(tr); };
+  if (!runs.length){ row(["No finished runs on this version yet."], "td"); return; }
+  row(["When", "Rounds", ...SC.seats.map(s => s.name), "Result", "Votes", "Skipped", "Cost (USD)"], "th");
+  for (const r of runs.slice().reverse())
+    row([new Date(r.when).toLocaleString(), r.rounds, ...SC.seats.map(s => (r.seats[s.id] || "").split("/").pop()), r.result,
+         SC.seats.map(s => `${s.name[0]}: ${(r.votes || {})[s.id] || "?"}`).join(", "), r.skipped, r.cost ? r.cost.toFixed(4) : "n/a"], "td");
+}
+
+// ---------- buttons ----------
+$("run").addEventListener("click", run);
+$("stop").addEventListener("click", () => ctrl && ctrl.abort());
+$("showPrivate").addEventListener("change", render);
+$("copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("log").textContent); status("Log copied."); }
+  catch { status("Couldn't copy. Press and hold the log to select it instead."); }
+});
+$("save").addEventListener("click", () => {
+  const {key, ...rest} = state;
+  const blob = new Blob([JSON.stringify({...rest, log: fullLog()}, null, 2)], {type: "application/json"});
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+  a.download = `${SC.id}-v${SC.version}-` + state.started.replace(/[:.]/g, "-") + ".json"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+$("saveKey").addEventListener("click", () => { store.set("sim_key", $("key").value.trim()); status("Key saved in this browser."); });
+$("forgetKey").addEventListener("click", () => { store.del("sim_key"); $("key").value = ""; status("Key forgotten."); });
+$("sameAll").addEventListener("click", () => {
+  if (!SC) return;
+  const first = $("model_" + SC.seats[0].id).value;
+  for (const s of SC.seats.slice(1)) setSeatModel(s.id, first);
+});
+$("rotate").addEventListener("click", () => {
+  if (!SC) return;
+  const m = SC.seats.map(s => $("model_" + s.id).value);
+  SC.seats.forEach((s, i) => setSeatModel(s.id, m[(i + m.length - 1) % m.length]));
+});
+$("clearRuns").addEventListener("click", () => { store.del("sim_runs"); showRuns(); });
+$("scenarioPick").addEventListener("change", loadPicked);
+$("scenarioFile").addEventListener("change", async ev => {
+  const f = ev.target.files && ev.target.files[0]; if (!f) return;
+  useScenario(await f.text(), f.name);
+});
+$("key").value = store.get("sim_key", "");
+(async () => { await loadIndex(); await loadModels(); })();
+</script>
+</body>
+</html>
