@@ -49,9 +49,10 @@ th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-alig
 <h2>2. Your OpenRouter key</h2>
 <label for="key">Kept in this browser only. It is sent to openrouter.ai and nowhere else.</label>
 <input id="key" type="password" autocomplete="off" placeholder="sk-or-...">
-<div class="row" style="margin-top:8px"><button id="saveKey">Save key</button><button id="forgetKey">Forget key</button></div>
+<div class="row" style="margin-top:8px"><button id="saveKey">Save key</button><button id="forgetKey">Forget key</button><span id="keyNote" role="status" style="margin-bottom:8px;font-weight:600"></span></div>
 
 <h2>3. Who sits where</h2>
+<label class="inline" style="margin-bottom:8px"><input id="freeOnly" type="checkbox" checked> Free models only</label>
 <div id="seats"></div>
 <div class="row"><button id="sameAll">Give every seat the first seat's model</button><button id="rotate">Rotate models one seat along</button></div>
 <div id="roundsBox"><label for="rounds">Rounds of talk</label><select id="rounds"></select></div>
@@ -350,15 +351,19 @@ const price = m => {
   if (p.prompt === undefined || isNaN(f(p.prompt))) return "";
   return ` ($${f(p.prompt).toFixed(2)} in, $${f(p.completion).toFixed(2)} out per million tokens, USD)`;
 };
+// batch variants cannot answer a chat call, so they are never offered
+const usable = () => MODELS.filter(m => !/:batch$/i.test(m.id) && (!$("freeOnly").checked || /:free$/i.test(m.id)));
+function keyNote(){ $("keyNote").textContent = store.get("sim_key", "") ? "✓ A key is saved in this browser." : "No key saved yet."; }
 function buildSeats(){
   const box = $("seats"); box.textContent = "";
   if (!SC) return;
   const saved = store.get("sim_seats_" + SC.id, {});
-  const providers = [...new Set(MODELS.map(m => m.id.split("/")[0]))].sort();
+  const LIST = usable();
+  const providers = [...new Set(LIST.map(m => m.id.split("/")[0]))].sort();
   for (const p of SC.seats){
     const d = document.createElement("div"); d.className = "seat";
     const b = document.createElement("b"); b.textContent = who(p); d.appendChild(b);
-    if (MODELS.length){
+    if (LIST.length){
       const l1 = document.createElement("label"); l1.textContent = "Maker"; l1.htmlFor = "prov_" + p.id;
       const s1 = document.createElement("select"); s1.id = "prov_" + p.id;
       for (const pr of providers){ const o = document.createElement("option"); o.value = o.textContent = pr; s1.appendChild(o); }
@@ -366,7 +371,7 @@ function buildSeats(){
       const s2 = document.createElement("select"); s2.id = "model_" + p.id;
       const fill = keep => {
         s2.textContent = "";
-        const list = MODELS.filter(m => m.id.split("/")[0] === s1.value).sort((a, b) => (b.created || 0) - (a.created || 0));
+        const list = LIST.filter(m => m.id.split("/")[0] === s1.value).sort((a, b) => (b.created || 0) - (a.created || 0));
         for (const m of list){ const o = document.createElement("option"); o.value = m.id; o.textContent = (m.name || m.id) + price(m); s2.appendChild(o); }
         if (keep && list.some(m => m.id === keep)) s2.value = keep;
       };
@@ -697,8 +702,15 @@ $("save").addEventListener("click", () => {
   a.download = `${SC.id}-v${SC.version}-${state.test ? "TEST-" : ""}` + state.started.replace(/[:.]/g, "-") + ".json"; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 });
-$("saveKey").addEventListener("click", () => { store.set("sim_key", $("key").value.trim()); status("Key saved in this browser."); });
-$("forgetKey").addEventListener("click", () => { store.del("sim_key"); $("key").value = ""; status("Key forgotten."); });
+$("saveKey").addEventListener("click", () => {
+  const k = $("key").value.trim();
+  if (!k){ $("keyNote").textContent = "Paste a key first."; return; }
+  store.set("sim_key", k);
+  $("keyNote").textContent = store.get("sim_key", "") === k ? "✓ Key saved in this browser." : "Couldn't save. This browser is blocking storage, so the key lasts only until you close the page.";
+});
+$("forgetKey").addEventListener("click", () => { store.del("sim_key"); $("key").value = ""; $("keyNote").textContent = "Key forgotten."; });
+$("freeOnly").addEventListener("change", () => { store.set("sim_free", $("freeOnly").checked); buildSeats(); });
+$("freeOnly").checked = store.get("sim_free", true);
 $("sameAll").addEventListener("click", () => {
   if (!SC) return;
   const first = $("model_" + SC.seats[0].id).value;
@@ -716,6 +728,7 @@ $("scenarioFile").addEventListener("change", async ev => {
   useScenario(await f.text(), f.name);
 });
 $("key").value = store.get("sim_key", "");
+keyNote();
 (async () => { await loadIndex(); await loadModels(); })();
 </script>
 </body>
